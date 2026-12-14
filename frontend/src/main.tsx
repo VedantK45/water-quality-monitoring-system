@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
@@ -20,19 +20,17 @@ import {
   Thermometer,
   Waves,
 } from "lucide-react";
-import { api, parameters, restore, setSession, stamp, subscribe } from "./api";
+import { api, parameters, reportPdf, restore, setSession, stamp, subscribe } from "./api";
 import type { Dashboard, Parameter, Reading, Session, Summary } from "./api";
 import "./style.css";
 
 const meta = {
   tds: ["Dissolved solids", "mg/L"],
-  ph: ["pH level", "pH"],
   turbidity: ["Turbidity", "NTU"],
   temperature: ["Temperature", "°C"],
 };
 const icons = {
   tds: FlaskConical,
-  ph: Droplet,
   turbidity: Waves,
   temperature: Thermometer,
 };
@@ -217,6 +215,53 @@ function Login() {
     </main>
   );
 }
+function PdfAnalysis({ id }: { id: string }) {
+  const [pdf, setPdf] = useState<Blob | null>(null);
+  const [url, setUrl] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const dialog = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    if (!pdf || !dialog.current) return;
+    const objectUrl = URL.createObjectURL(pdf);
+    setUrl(objectUrl);
+    dialog.current.showModal();
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [pdf]);
+
+  async function open() {
+    setLoading(true);
+    setError("");
+    try {
+      setPdf(await reportPdf(id));
+    } catch (e) {
+      setError(message(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <>
+      <button className="secondary" onClick={open} disabled={loading}>
+        <FileText size={16} /> {loading ? "Opening PDF…" : "Show AI analysis"}
+      </button>
+      {error && <p role="alert" className="error">{error}</p>}
+      <dialog ref={dialog} className="pdf-dialog" aria-label="AI analysis PDF" onClose={() => {
+        setPdf(null);
+        setUrl("");
+      }}>
+        <div className="pdf-toolbar">
+          <h2>AI analysis</h2>
+          {url && <a href={url} download={`water-assessment-${id}.pdf`}>Download PDF</a>}
+          <form method="dialog"><button className="secondary">Close</button></form>
+        </div>
+        {url && <iframe src={url} title="Water quality assessment PDF" />}
+      </dialog>
+    </>
+  );
+}
 function Report({ r, retry }: { r: Reading; retry?: () => void }) {
   return (
     <section className="panel report">
@@ -235,7 +280,7 @@ function Report({ r, retry }: { r: Reading; retry?: () => void }) {
         <span className="chip">
           {r.status === "ready"
             ? "Generated"
-            : r.status === "failed"
+            : r.status === "failed" || r.status === "legacy"
               ? "Unavailable"
               : "Generating"}
         </span>
@@ -251,16 +296,16 @@ function Report({ r, retry }: { r: Reading; retry?: () => void }) {
           </ul>
           <h3>Follow-up</h3>
           <p>{r.report.follow_up}</p>
-          <small>
-            Groq · {r.model} · Four sensor readings alone cannot establish
-            drinking-water safety.
-          </small>
+          <p><small>Groq · {r.model}</small></p>
+          <PdfAnalysis key={r.id} id={r.id} />
         </>
       ) : (
         <div className="notice">
           {r.status === "failed"
             ? r.error
-            : "Your reading is saved. The assessment is being prepared."}{" "}
+            : r.status === "legacy"
+              ? "PDF analysis is unavailable for this earlier reading."
+              : "Your reading is saved. The assessment is being prepared."}{" "}
           {r.status === "failed" && retry && (
             <button className="textbtn" onClick={retry}>
               Retry report
@@ -442,31 +487,25 @@ function Overview() {
       <div className="station">
         <Radio />
         <div>
-          <b>
-            {r
-              ? r.simulated
-                ? "Simulated sensor"
-                : "Connected sensor"
-              : "Sensor station"}
-          </b>
+          <b>Sensor station</b>
           <small>
             {r
               ? "Measured " + stamp(r.measured_at)
               : data
-                ? "Ready for the first refresh"
+                ? "Waiting for the first sensor reading"
                 : "Loading station…"}
           </small>
         </div>
-        <div className="next">
+        {data?.pull_enabled && <div className="next">
           <Clock3 size={16} />
           <span>
             Next refresh
             <br />
             <b>
-              {data?.next_fetch ? stamp(data.next_fetch) : "After first sample"}
+              {data.next_fetch ? stamp(data.next_fetch) : "Waiting for first fetch"}
             </b>
           </span>
-        </div>
+        </div>}
       </div>
       <Metrics r={r} />
       {r && Date.now() - Date.parse(r.measured_at) > 3600000 && (
@@ -484,7 +523,7 @@ function Overview() {
             <h2>Water quality assessment</h2>
           </div>
           <p className="muted">
-            Refresh the sensor to generate your first report.
+            An analysis will appear after the first sensor reading arrives.
           </p>
         </section>
       )}
@@ -493,19 +532,27 @@ function Overview() {
 }
 function Archive() {
   const [page, setPage] = useState(1),
+    [date, setDate] = useState(""),
     [list, save] = useState<{ items: Summary[]; total: number } | null>(null),
     [detail, open] = useState<Reading | null>(null),
     [error, fail] = useState("");
   useEffect(() => {
     let active = true;
     save(null);
-    api<{ items: Summary[]; total: number }>("/reports?page=" + page)
+    fail("");
+    const query = new URLSearchParams({ page: String(page) });
+    if (date) query.set("date", date);
+    api<{ items: Summary[]; total: number }>("/reports?" + query)
       .then((v) => active && save(v))
       .catch((e) => active && fail(message(e)));
     return () => {
       active = false;
     };
-  }, [page]);
+  }, [page, date]);
+  function chooseDate(value: string) {
+    setPage(1);
+    setDate(value);
+  }
   async function view(id: string) {
     try {
       open(await api<Reading>("/reports/" + id));
@@ -525,12 +572,12 @@ function Archive() {
       {detail ? (
         <>
           <button className="secondary back" onClick={() => open(null)}>
-            <ArrowLeft size={16} /> All reports
+            <ArrowLeft size={16} /> Back to history
           </button>
           <div className="station">
             <BookOpen />
             <div>
-              <b>{detail.simulated ? "Simulated sample" : "Sensor sample"}</b>
+              <b>Sensor sample</b>
               <small>Measured {stamp(detail.measured_at)}</small>
             </div>
           </div>
@@ -540,8 +587,14 @@ function Archive() {
       ) : (
         <section className="panel">
           <div className="section-head">
-            <h2>Generated reports</h2>
+            <h2>Sensor readings</h2>
             <span className="chip">{list?.total ?? "…"} total</span>
+          </div>
+          <div className="history-filter">
+            <label htmlFor="measurement-date">Measurement date (IST)</label>
+            <input id="measurement-date" type="date" value={date}
+              onChange={(event) => chooseDate(event.target.value)} />
+            {date && <button className="secondary" onClick={() => chooseDate("")}>Clear date</button>}
           </div>
           {list?.items.length ? (
             <div className="table-wrap">
@@ -558,11 +611,11 @@ function Archive() {
                   {list.items.map((r) => (
                     <tr key={r.id}>
                       <td>
-                        <b>{r.simulated ? "Simulated sensor" : "Sensor"}</b>
+                        <b>Sensor</b>
                         <small>{r.sample_id}</small>
                       </td>
                       <td>{stamp(r.measured_at)}</td>
-                      <td>{stamp(r.generated_at)}</td>
+                      <td>{r.generated_at ? stamp(r.generated_at) : r.status === "pending" ? "Generating" : "Unavailable"}</td>
                       <td>
                         <button
                           className="secondary"
@@ -581,8 +634,8 @@ function Archive() {
               <FileText />
               <p>
                 {list
-                  ? "Your generated reports will appear here."
-                  : "Loading reports…"}
+                  ? date ? "No readings for this date." : "Your sensor readings will appear here."
+                  : "Loading readings…"}
               </p>
             </div>
           )}

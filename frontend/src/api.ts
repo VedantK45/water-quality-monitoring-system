@@ -20,12 +20,12 @@ export async function restore(): Promise<boolean> {
     });
   return refreshing;
 }
-export async function api<T>(
+async function request(
   path: string,
   method = "GET",
   body?: unknown,
   retry = true,
-): Promise<T> {
+): Promise<Response> {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
@@ -41,7 +41,7 @@ export async function api<T>(
     !path.startsWith("/auth/") &&
     (await restore())
   )
-    return api(path, method, body, false);
+    return request(path, method, body, false);
   if (!r.ok) {
     const error = await r.json().catch(() => ({}));
     throw new Error(
@@ -50,9 +50,15 @@ export async function api<T>(
         : "Request failed. Check your input and try again.",
     );
   }
-  return r.json();
+  return r;
 }
-export const parameters = ["tds", "ph", "turbidity", "temperature"] as const;
+export async function api<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+  return (await request(path, method, body)).json();
+}
+export async function reportPdf(id: string): Promise<Blob> {
+  return (await request("/reports/" + id + "/pdf")).blob();
+}
+export const parameters = ["tds", "turbidity", "temperature"] as const;
 export type Parameter = (typeof parameters)[number];
 export type Values = Record<Parameter, number>;
 export type Summary = {
@@ -60,11 +66,10 @@ export type Summary = {
   sample_id: string;
   measured_at: string;
   generated_at: string | null;
-  simulated: boolean;
+  status: "pending" | "failed" | "ready" | "legacy";
 };
 export type Reading = Values &
   Summary & {
-    status: "pending" | "failed" | "ready";
     error: string | null;
     model: string | null;
     report: {
@@ -78,6 +83,7 @@ export type Dashboard = {
   trend: (Values & { measured_at: string })[];
   next_fetch: string | null;
   fetch_error: string | null;
+  pull_enabled: boolean;
 };
 export function stamp(s: string | null) {
   return s
@@ -88,6 +94,7 @@ export function stamp(s: string | null) {
         year: "numeric",
         hour: "2-digit",
         minute: "2-digit",
+        second: "2-digit",
         hour12: true,
       }).format(new Date(s)) + " IST"
     : "—";
