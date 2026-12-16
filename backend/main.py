@@ -1,6 +1,6 @@
 import logging
 from contextlib import asynccontextmanager
-from datetime import date
+#from datetime import date
 from threading import Event, Thread
 from uuid import UUID
 
@@ -11,15 +11,21 @@ from fastapi.staticfiles import StaticFiles
 
 from .auth import bearer, identity, router, secret
 from .core import ROOT, database, migrate
-from .monitor import Sample, acquire, ingest, ingest_enabled, sensor_owner, sensor_url, valid_sensor_token
-from .report_pdf import render_pdf
+from .monitor import (
+    Sample,
+    ingest,
+    ingest_enabled,
+    sensor_owner,
+    sensor_url,
+    valid_sensor_token,
+)
+from .report_pdf import render_hourly_pdf
 from .reports import tick
 
 report_status = """CASE WHEN status='ready' AND NOT COALESCE(report ? '_prompt_version', false)
                          THEN 'legacy' ELSE status END"""
 fields = f"""id,sample_id,measured_at,tds,turbidity,temperature,{report_status} AS status,generated_at,
              CASE WHEN report ? '_prompt_version' THEN report - '_prompt_version' END AS report,model,error"""
-
 
 def worker(stop):
     while not stop.is_set():
@@ -80,59 +86,138 @@ def dashboard(owner: UUID = Depends(identity)):
 
 @app.post("/api/v1/refresh")
 def manual_refresh(owner: UUID = Depends(identity)):
-    result = acquire(owner)
-    if result == "failed":
-        raise HTTPException(502, "The sensor could not provide a valid sample.")
-    return {"status": result}
+    return dashboard(owner)
 
 
-@app.get("/api/v1/reports")
-def history(page: int = Query(1, ge=1),
-            measured_on: date | None = Query(None, alias="date", description="Measurement date in Asia/Kolkata"),
-            owner: UUID = Depends(identity)):
-    criteria = "owner=%s AND NOT simulated"
-    filters = (owner,)
-    if measured_on is not None:
-        criteria += """ AND measured_at >= (%s::timestamp AT TIME ZONE 'Asia/Kolkata')
-                         AND measured_at < ((%s::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata')"""
-        filters += (measured_on, measured_on)
+@app.get("/api/v1/hourly-reports")
+def hourly_report_history(
+    page: int = Query(1, ge=1),
+    owner: UUID = Depends(identity)
+):
+    page_size = 10
+
     with database() as cur:
-        cur.execute(f"SELECT count(*) AS total FROM readings WHERE {criteria}", filters)
+        cur.execute("""
+            SELECT COUNT(*) AS total
+            FROM hourly_reports
+            WHERE owner = %s
+        """, (owner,))
         total = cur.fetchone()["total"]
-        cur.execute(f"""SELECT id,measured_at,generated_at,sample_id,{report_status} AS status FROM readings
-                        WHERE {criteria} ORDER BY measured_at DESC,id DESC LIMIT 10 OFFSET %s""",
-                    (*filters, (page - 1) * 10))
-        return {"total": total, "items": cur.fetchall()}
+
+        cur.execute("""
+            SELECT
+                id,
+                source,
+                window_start,
+                window_end,
+                sample_count,
+                status,
+                generated_at,
+                error
+            FROM hourly_reports
+            WHERE owner = %s
+            ORDER BY window_start DESC
+            LIMIT %s OFFSET %s
+        """, (owner, page_size, (page - 1) * page_size))
+
+        items = cur.fetchall()
+
+    return {
+        "total": total,
+        "page": page,
+        "items": items
+    }
 
 
-@app.get("/api/v1/reports/{report_id}")
-def detail(report_id: UUID, owner: UUID = Depends(identity)):
+@app.get("/api/v1/hourly-reports/{report_id}")
+def hourly_report_detail(
+    report_id: UUID,
+    owner: UUID = Depends(identity)
+):
     with database() as cur:
-        cur.execute(f"SELECT {fields} FROM readings WHERE id=%s AND owner=%s AND NOT simulated", (report_id, owner))
+        cur.execute("""
+            SELECT
+                id,
+                source,
+                window_start,
+                window_end,
+                sample_count,
+                statistics,
+                CASE
+                    WHEN report ? '_prompt_version'
+                    THEN report - '_prompt_version'
+                    ELSE report
+                END AS report,
+                status,
+                model,
+                generated_at,
+                error
+            FROM hourly_reports
+            WHERE id = %s AND owner = %s
+        """, (report_id, owner))
+
         result = cur.fetchone()
-        if not result:
-            raise HTTPException(404, "Report unavailable.")
-        return result
+
+    if not result:
+        raise HTTPException(404, "Hourly report unavailable.")
+
+    return result
 
 
-@app.get("/api/v1/reports/{report_id}/pdf", response_class=Response,
-         responses={200: {"content": {"application/pdf": {}}}})
-def report_pdf(report_id: UUID, owner: UUID = Depends(identity)):
-    reading = detail(report_id, owner)
-    if reading["status"] != "ready" or not reading["report"]:
-        raise HTTPException(409, "PDF analysis is unavailable for this reading.")
-    return Response(render_pdf(reading), media_type="application/pdf",
-                    headers={"Content-Disposition": f'inline; filename="water-assessment-{report_id}.pdf"',
-                             "Cache-Control": "private, no-store"})
+
+@app.get(
+    "/api/v1/hourly-reports/{report_id}/pdf",
+    response_class=Response,
+    responses={200: {"content": {"application/pdf": {}}}}
+)
+def hourly_report_pdf(
+    report_id: UUID,
+    owner: UUID = Depends(identity)
+):
+    report = hourly_report_detail(report_id, owner)
+
+    if report["status"] != "ready":
+        raise HTTPException(409, "Hourly report is not ready.")
+
+    pdf = render_hourly_pdf(report)
+
+    return Response(
+        pdf,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition":
+                f'attachment; filename="hourly-report-{report_id}.pdf"',
+            "Cache-Control": "private, no-store"
+        }
+    )
 
 
-@app.post("/api/v1/reports/{report_id}/retry")
-def retry(report_id: UUID, owner: UUID = Depends(identity)):
+@app.post("/api/v1/hourly-reports/{report_id}/retry")
+def retry_hourly_report(
+    report_id: UUID,
+    owner: UUID = Depends(identity)
+):
     with database() as cur:
-        cur.execute("""UPDATE readings SET status='pending',retry_at=now(),attempts=0,error=NULL
-                    WHERE id=%s AND owner=%s AND NOT simulated AND status='failed' RETURNING id""", (report_id, owner))
+        cur.execute("""
+            UPDATE hourly_reports
+            SET
+                status = 'pending',
+                retry_at = now(),
+                attempts = 0,
+                error = NULL,
+                claimed_at = NULL
+            WHERE id = %s
+              AND owner = %s
+              AND status = 'failed'
+            RETURNING id
+        """, (report_id, owner))
+
         if not cur.fetchone():
-            raise HTTPException(409, "No failed report to retry.")
+            raise HTTPException(
+                409,
+                "No failed hourly report available to retry."
+            )
+
     return {"status": "pending"}
 
 

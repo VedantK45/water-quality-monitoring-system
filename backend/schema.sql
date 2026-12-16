@@ -27,3 +27,39 @@ END $$;
 CREATE INDEX IF NOT EXISTS latest_measurement ON readings(owner,measured_at DESC);
 CREATE INDEX IF NOT EXISTS report_history ON readings(owner,generated_at DESC) WHERE status='ready';
 CREATE INDEX IF NOT EXISTS due_reports ON readings(retry_at) WHERE status='pending';
+
+CREATE TABLE IF NOT EXISTS hourly_reports (
+    id UUID PRIMARY KEY,
+    owner UUID NOT NULL REFERENCES monitors(owner),
+    source TEXT NOT NULL,
+
+    window_start TIMESTAMPTZ NOT NULL,
+    window_end TIMESTAMPTZ NOT NULL,
+
+    CHECK (window_end > window_start),
+    
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    statistics JSONB,
+    report JSONB,
+
+    status TEXT NOT NULL DEFAULT 'pending'
+        CHECK (
+            status IN ('pending', 'generating', 'ready', 'failed')
+        ),
+
+    model TEXT,
+    generated_at TIMESTAMPTZ,
+    error TEXT,
+
+    attempts INTEGER NOT NULL DEFAULT 0,
+    retry_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    claimed_at TIMESTAMPTZ,
+
+    UNIQUE(owner, source, window_start,window_end)
+);
+
+CREATE INDEX IF NOT EXISTS hourly_report_due
+ON hourly_reports(status, retry_at, window_end);
+
+CREATE INDEX IF NOT EXISTS hourly_report_history
+ON hourly_reports(owner, window_start DESC);

@@ -4,7 +4,6 @@ import {
   Activity,
   ArrowLeft,
   ArrowRight,
-  BookOpen,
   ChevronRight,
   Clock3,
   Droplet,
@@ -21,7 +20,7 @@ import {
   Waves,
 } from "lucide-react";
 import { api, parameters, reportPdf, restore, setSession, stamp, subscribe } from "./api";
-import type { Dashboard, Parameter, Reading, Session, Summary } from "./api";
+import type { Dashboard, HourlyReport, HourlyReportPage, Parameter, Reading, Session } from "./api";
 import "./style.css";
 
 const meta = {
@@ -262,56 +261,86 @@ function PdfAnalysis({ id }: { id: string }) {
     </>
   );
 }
-function Report({ r, retry }: { r: Reading; retry?: () => void }) {
+function Report({
+  r,
+  retry,
+}: {
+  r: HourlyReport | null;
+  retry?: () => void;
+}) {
   return (
     <section className="panel report">
       <div className="section-head">
-        <span className="tile">
-          <FileText />
-        </span>
+        <span className="tile"><FileText /></span>
         <div>
-          <h2>Water quality assessment</h2>
+          <h2>One Minute wastewater assessment</h2>
           <small>
-            {r.generated_at
-              ? stamp(r.generated_at)
-              : "Report for the current sample"}
+            {r
+              ? `${stamp(r.window_start)} to ${stamp(r.window_end)}`
+              : "Waiting for the first completed minute reporting period"}
           </small>
         </div>
         <span className="chip">
-          {r.status === "ready"
-            ? "Generated"
-            : r.status === "failed" || r.status === "legacy"
-              ? "Unavailable"
-              : "Generating"}
+          {!r ? "Waiting" : r.status === "ready" ? "Generated" :
+            r.status === "failed" ? "Unavailable" :
+            r.status === "generating" ? "Generating" : "Queued"}
         </span>
       </div>
-      {r.report ? (
-        <>
-          <p>{r.report.summary}</p>
-          <h3>Observations</h3>
-          <ul>
-            {r.report.observations.map((o, i) => (
-              <li key={i}>{o}</li>
-            ))}
-          </ul>
-          <h3>Follow-up</h3>
-          <p>{r.report.follow_up}</p>
-          <p><small>Groq · {r.model}</small></p>
-          <PdfAnalysis key={r.id} id={r.id} />
-        </>
+
+      {!r ? (
+        <p className="muted">
+          An AI assessment will appear after a complete reporting  minute and the
+          30-second upload grace period.
+        </p>
       ) : (
-        <div className="notice">
-          {r.status === "failed"
-            ? r.error
-            : r.status === "legacy"
-              ? "PDF analysis is unavailable for this earlier reading."
-              : "Your reading is saved. The assessment is being prepared."}{" "}
-          {r.status === "failed" && retry && (
-            <button className="textbtn" onClick={retry}>
-              Retry report
-            </button>
+        <>
+          <p>
+            <b>Reporting period:</b> {stamp(r.window_start)} to {stamp(r.window_end)}
+            <br />
+            <b>Readings analysed:</b> {r.sample_count}
+            <br />
+            <b>Report generated:</b> {stamp(r.generated_at)}
+          </p>
+
+          {r.status === "failed" && (
+            <div className="notice">
+              {r.error || "AI report generation failed."}{" "}
+              {retry && (
+                <button className="textbtn" onClick={retry}>Retry report</button>
+              )}
+            </div>
           )}
-        </div>
+
+          {r.status !== "ready" && r.status !== "failed" && (
+            <div className="notice">
+              The one-minute report is {r.status === "generating" ? "being generated" : "queued"}.
+              This panel will update automatically.
+            </div>
+          )}
+
+          {r.report && (
+            <>
+              <h3>Executive Summary</h3>
+              <p>{r.report.summary}</p>
+
+              <h3>Observations</h3>
+              <ul>
+                {r.report.observations.map((item, i) => <li key={i}>{item}</li>)}
+              </ul>
+
+              <h3>Recommendations</h3>
+              <ul>
+                {r.report.recommendations?.map((item, i) => <li key={i}>{item}</li>)}
+              </ul>
+
+              <h3>Follow-up for Next Monitoring Period</h3>
+              <p>{r.report.follow_up}</p>
+
+              <p><small>AI model: {r.model || "Not available"}</small></p>
+              <PdfAnalysis key={r.id} id={r.id} />
+            </>
+          )}
+        </>
       )}
     </section>
   );
@@ -354,7 +383,7 @@ function Trend({ rows }: { rows: Dashboard["trend"] }) {
       <div className="section-head">
         <div>
           <h2>Measurement trend</h2>
-          <small>Latest 24 samples</small>
+          <small>Latest samples</small>
         </div>
         <select
           aria-label="Chart parameter"
@@ -427,200 +456,200 @@ function Trend({ rows }: { rows: Dashboard["trend"] }) {
   );
 }
 function Overview() {
-  const [data, save] = useState<Dashboard | null>(null),
-    [error, fail] = useState(""),
-    [busy, working] = useState(false);
+  const [data, save] = useState<Dashboard | null>(null);
+  const [latestReport, setLatestReport] = useState<HourlyReport | null>(null);
+  const [error, fail] = useState("");
+  const [busy, working] = useState(false);
+
+  async function loadOverview() {
+    const [dashboardData, history] = await Promise.all([
+      api<Dashboard>("/dashboard"),
+      api<HourlyReportPage>("/hourly-reports?page=1"),
+    ]);
+
+    save(dashboardData);
+
+    if (history.items.length > 0) {
+      const detail = await api<HourlyReport>(
+        `/hourly-reports/${history.items[0].id}`,
+      );
+      setLatestReport(detail);
+    } else {
+      setLatestReport(null);
+    }
+  }
+
   useEffect(() => {
     let active = true;
+
     async function poll() {
       try {
-        const d = await api<Dashboard>("/dashboard");
-        if (active) save(d);
+        await loadOverview();
+        if (active) fail("");
       } catch (e) {
         if (active) fail(message(e));
       }
     }
+
     void poll();
-    const timer = setInterval(poll, 4000);
+    const timer = setInterval(poll, 5000);
     return () => {
       active = false;
       clearInterval(timer);
     };
   }, []);
+
   async function act(path: string) {
     working(true);
     fail("");
     try {
       await api(path, "POST");
-      save(await api<Dashboard>("/dashboard"));
+      await loadOverview();
     } catch (e) {
       fail(message(e));
     } finally {
       working(false);
     }
   }
+
   const r = data?.latest ?? null;
+
   return (
     <>
       <div className="page-head">
         <div>
-          <div className="eyebrow">
-            <span /> MONITORING WORKSPACE
-          </div>
+          <div className="eyebrow"><span /> MONITORING WORKSPACE</div>
           <h1>Overview</h1>
-          <p>Water parameters and the latest assessment.</p>
+          <p>Water parameters and the latest one-minute wastewater assessment.</p>
         </div>
-        <button
-          className="primary"
-          disabled={busy}
-          onClick={() => act("/refresh")}
-        >
+        <button className="primary" disabled={busy} onClick={() => act("/refresh")}>
           <RefreshCw size={16} />
           {busy ? "Refreshing…" : "Manual refresh"}
         </button>
       </div>
+
       {(error || data?.fetch_error) && (
-        <p role="alert" className="error">
-          {error || data?.fetch_error}
-        </p>
+        <p role="alert" className="error">{error || data?.fetch_error}</p>
       )}
+
       <div className="station">
         <Radio />
         <div>
           <b>Sensor station</b>
           <small>
-            {r
-              ? "Measured " + stamp(r.measured_at)
-              : data
-                ? "Waiting for the first sensor reading"
-                : "Loading station…"}
+            {r ? "Measured " + stamp(r.measured_at) :
+              data ? "Waiting for the first sensor reading" : "Loading station…"}
           </small>
         </div>
-        {data?.pull_enabled && <div className="next">
-          <Clock3 size={16} />
-          <span>
-            Next refresh
-            <br />
-            <b>
-              {data.next_fetch ? stamp(data.next_fetch) : "Waiting for first fetch"}
-            </b>
-          </span>
-        </div>}
+        {data?.pull_enabled && (
+          <div className="next">
+            <Clock3 size={16} />
+            <span>
+              Next refresh<br />
+              <b>{data.next_fetch ? stamp(data.next_fetch) : "Waiting for first fetch"}</b>
+            </span>
+          </div>
+        )}
       </div>
+
       <Metrics r={r} />
-      {r && Date.now() - Date.parse(r.measured_at) > 3600000 && (
-        <p className="notice">The latest sample is more than one hour old.</p>
+      {r && Date.now() - Date.parse(r.measured_at) > 90_000 && (
+        <p className="notice">The latest sample is more than 90 seconds old.</p>
       )}
       <Trend rows={data?.trend ?? []} />
-      {r ? (
-        <Report r={r} retry={() => act("/reports/" + r.id + "/retry")} />
-      ) : (
-        <section className="panel">
-          <div className="section-head">
-            <span className="tile">
-              <FileText />
-            </span>
-            <h2>Water quality assessment</h2>
-          </div>
-          <p className="muted">
-            An analysis will appear after the first sensor reading arrives.
-          </p>
-        </section>
-      )}
+      <Report
+        r={latestReport}
+        retry={latestReport?.status === "failed"
+          ? () => act(`/hourly-reports/${latestReport.id}/retry`)
+          : undefined}
+      />
     </>
   );
 }
 function Archive() {
-  const [page, setPage] = useState(1),
-    [date, setDate] = useState(""),
-    [list, save] = useState<{ items: Summary[]; total: number } | null>(null),
-    [detail, open] = useState<Reading | null>(null),
-    [error, fail] = useState("");
+  const [page, setPage] = useState(1);
+  const [list, save] = useState<HourlyReportPage | null>(null);
+  const [detail, open] = useState<HourlyReport | null>(null);
+  const [error, fail] = useState("");
+
   useEffect(() => {
     let active = true;
     save(null);
     fail("");
-    const query = new URLSearchParams({ page: String(page) });
-    if (date) query.set("date", date);
-    api<{ items: Summary[]; total: number }>("/reports?" + query)
-      .then((v) => active && save(v))
-      .catch((e) => active && fail(message(e)));
-    return () => {
-      active = false;
-    };
-  }, [page, date]);
-  function chooseDate(value: string) {
-    setPage(1);
-    setDate(value);
-  }
+
+    api<HourlyReportPage>(`/hourly-reports?page=${page}`)
+      .then((value) => { if (active) save(value); })
+      .catch((e) => { if (active) fail(message(e)); });
+
+    return () => { active = false; };
+  }, [page]);
+
   async function view(id: string) {
     try {
-      open(await api<Reading>("/reports/" + id));
+      open(await api<HourlyReport>(`/hourly-reports/${id}`));
       fail("");
     } catch (e) {
       fail(message(e));
     }
   }
+
   return (
     <>
-      <div className="eyebrow">
-        <span /> MONITORING WORKSPACE
-      </div>
+      <div className="eyebrow"><span /> MONITORING WORKSPACE</div>
       <h1>Report history</h1>
-      <p className="subtitle">Review assessments from earlier measurements.</p>
-      {error && <p className="error">{error}</p>}
+      <p className="subtitle">Review completed one-minute wastewater assessments.</p>
+      {error && <p className="error" role="alert">{error}</p>}
+
       {detail ? (
         <>
           <button className="secondary back" onClick={() => open(null)}>
             <ArrowLeft size={16} /> Back to history
           </button>
-          <div className="station">
-            <BookOpen />
-            <div>
-              <b>Sensor sample</b>
-              <small>Measured {stamp(detail.measured_at)}</small>
-            </div>
-          </div>
-          <Metrics r={detail} />
-          <Report r={detail} />
+          <Report
+            r={detail}
+            retry={detail.status === "failed"
+              ? async () => {
+                  try {
+                    await api(`/hourly-reports/${detail.id}/retry`, "POST");
+                    open(await api<HourlyReport>(`/hourly-reports/${detail.id}`));
+                  } catch (e) {
+                    fail(message(e));
+                  }
+                }
+              : undefined}
+          />
         </>
       ) : (
         <section className="panel">
           <div className="section-head">
-            <h2>Sensor readings</h2>
+            <h2>One Minute reports</h2>
             <span className="chip">{list?.total ?? "…"} total</span>
           </div>
-          <div className="history-filter">
-            <label htmlFor="measurement-date">Measurement date (IST)</label>
-            <input id="measurement-date" type="date" value={date}
-              onChange={(event) => chooseDate(event.target.value)} />
-            {date && <button className="secondary" onClick={() => chooseDate("")}>Clear date</button>}
-          </div>
+
           {list?.items.length ? (
             <div className="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>Sample</th>
-                    <th>Measurement time</th>
-                    <th>Report generated</th>
+                    <th>Reporting period (IST)</th>
+                    <th>Readings</th>
+                    <th>Status</th>
+                    <th>Generated at</th>
                     <th></th>
                   </tr>
                 </thead>
                 <tbody>
-                  {list.items.map((r) => (
-                    <tr key={r.id}>
+                  {list.items.map((item) => (
+                    <tr key={item.id}>
                       <td>
-                        <b>Sensor</b>
-                        <small>{r.sample_id}</small>
+                        <b>{stamp(item.window_start)}</b>
+                        <small>to {stamp(item.window_end)}</small>
                       </td>
-                      <td>{stamp(r.measured_at)}</td>
-                      <td>{r.generated_at ? stamp(r.generated_at) : r.status === "pending" ? "Generating" : "Unavailable"}</td>
+                      <td>{item.sample_count}</td>
+                      <td>{item.status}</td>
+                      <td>{item.generated_at ? stamp(item.generated_at) : "—"}</td>
                       <td>
-                        <button
-                          className="secondary"
-                          onClick={() => view(r.id)}
-                        >
+                        <button className="secondary" onClick={() => view(item.id)}>
                           View <ChevronRight size={14} />
                         </button>
                       </td>
@@ -633,22 +662,18 @@ function Archive() {
             <div className="empty">
               <FileText />
               <p>
-                {list
-                  ? date ? "No readings for this date." : "Your sensor readings will appear here."
-                  : "Loading readings…"}
+                {list ? "No one-minute reports have been generated yet." : "Loading one-minute reports…"}
               </p>
             </div>
           )}
+
           {list && list.total > 10 && (
             <div className="pages">
               <button disabled={page === 1} onClick={() => setPage(page - 1)}>
                 Previous
               </button>{" "}
               Page {page}{" "}
-              <button
-                disabled={page * 10 >= list.total}
-                onClick={() => setPage(page + 1)}
-              >
+              <button disabled={page * 10 >= list.total} onClick={() => setPage(page + 1)}>
                 Next
               </button>
             </div>
